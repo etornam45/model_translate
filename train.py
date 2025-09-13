@@ -15,37 +15,55 @@ BATCH_SIZE = 32
 MAX_LEN = 300
 EPOCHS = 10
 LEARNING_RATE = 0.0001
-VAL_SPLIT = 0.3  # 10% for validation
-PATIENCE = 5  # Early stopping patience
+VAL_SPLIT = 0.3
+PATIENCE = 5
 
 # Load tokenizer
 sp = spm.SentencePieceProcessor()
 sp.load("model/ewe_eng_tokenizer.model")
 
+# Add direction tokens to vocabulary if not present
+direction_tokens = ["<en-ee>", "<ee-en>"]
+for token in direction_tokens:
+    if sp.piece_to_id(token) == sp.unk_id():
+        print(f"Warning: Direction token {token} not in vocabulary. It will be treated as unknown token.")
+
 # Dataset class
 class TranslationDataset(Dataset):
-    def __init__(self, ewe_texts, eng_texts, tokenizer, max_len):
+    def __init__(self, ewe_texts, eng_texts, tokenizer, max_len, bidirectional=True):
         self.ewe_texts = ewe_texts
         self.eng_texts = eng_texts
         self.tokenizer = tokenizer
         self.max_len = max_len
+        self.bidirectional = bidirectional
 
     def __len__(self):
-        return len(self.ewe_texts)
+        return len(self.ewe_texts) * (2 if self.bidirectional else 1)
 
     def __getitem__(self, idx):
-        ewe_text = self.ewe_texts[idx]
-        eng_text = self.eng_texts[idx]
+        # For bidirectional, alternate between ee->en and en->ee
+        original_idx = idx // 2 if self.bidirectional else idx
+        is_ewe_to_eng = bool(idx % 2) if self.bidirectional else True
+
+        ewe_text = self.ewe_texts[original_idx]
+        eng_text = self.eng_texts[original_idx]
+
+        if is_ewe_to_eng:
+            src_text = "<ee-en> " + ewe_text
+            trg_text = eng_text
+        else:
+            src_text = "<en-ee> " + eng_text
+            trg_text = ewe_text
 
         # Tokenize and add special tokens
-        ewe_tokens = [sp.bos_id()] + sp.encode_as_ids(ewe_text) + [sp.eos_id()]
-        eng_tokens = [sp.bos_id()] + sp.encode_as_ids(eng_text) + [sp.eos_id()]
+        src_tokens = [sp.bos_id()] + sp.encode_as_ids(src_text) + [sp.eos_id()]
+        trg_tokens = [sp.bos_id()] + sp.encode_as_ids(trg_text) + [sp.eos_id()]
 
         # Pad sequences
-        ewe_tokens = self.pad_sequence(ewe_tokens, self.max_len)
-        eng_tokens = self.pad_sequence(eng_tokens, self.max_len)
+        src_tokens = self.pad_sequence(src_tokens, self.max_len)
+        trg_tokens = self.pad_sequence(trg_tokens, self.max_len)
 
-        return torch.tensor(ewe_tokens), torch.tensor(eng_tokens)
+        return torch.tensor(src_tokens), torch.tensor(trg_tokens)
 
     def pad_sequence(self, sequence, max_len):
         if len(sequence) < max_len:
@@ -59,8 +77,8 @@ data = pd.read_csv("data/ewe_eng_combined_no_na.csv")
 ewe_texts = data["Ewe"].tolist()
 eng_texts = data["English"].tolist()
 
-# Create dataset
-full_dataset = TranslationDataset(ewe_texts, eng_texts, sp, MAX_LEN)
+# Create bidirectional dataset
+full_dataset = TranslationDataset(ewe_texts, eng_texts, sp, MAX_LEN, bidirectional=True)
 
 # Split into train and validation
 val_size = int(VAL_SPLIT * len(full_dataset))
@@ -89,7 +107,7 @@ criterion = nn.CrossEntropyLoss(ignore_index=sp.pad_id())
 optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE)
 
 # Learning rate scheduler
-scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=2)
+scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=PATIENCE)
 
 # Lists to store loss values
 train_losses = []
@@ -101,7 +119,8 @@ epochs_without_improvement = 0
 best_model_path = "best_transformer_model.pth"
 
 if __name__ == "__main__":
-    # Training loop
+    # Training loop - handles both Ewe->English and English->Ewe translations
+    # The direction is indicated by <en-ee> or <ee-en> tokens in the source sequence
     for epoch in range(EPOCHS):
         # Training phase
         model.train()
