@@ -149,6 +149,57 @@ class FeedForwardModel(nn.Module):
         return x
 
 
+class MoEFeedForward(nn.Module):
+    """
+    Simple gated Mixture-of-Experts feed-forward layer.
+    Gating: a linear layer that produces softmax over experts per token.
+    Experts: list of small feed-forward networks applied to inputs, outputs combined by gate.
+    This is a basic, CPU/GPU-friendly implementation intended for research/prototyping.
+    """
+    def __init__(self, d_model, d_ff, num_experts=4, dropout=0.1):
+        super().__init__()
+        self.num_experts = num_experts
+        self.d_model = d_model
+        self.d_ff = d_ff
+        self.dropout = nn.Dropout(dropout)
+
+        # gating network: maps d_model -> num_experts
+        self.gate = nn.Linear(d_model, num_experts)
+
+        # create experts: each is a two-layer MLP like FeedForwardModel
+        self.experts = nn.ModuleList([
+            nn.Sequential(nn.Linear(d_model, d_ff), nn.ReLU(), nn.Dropout(dropout), nn.Linear(d_ff, d_model))
+            for _ in range(num_experts)
+        ])
+
+    def forward(self, x):
+        # x: (batch, seq_len, d_model)
+        batch, seq_len, d_model = x.size()
+
+        # compute gating scores -> (batch, seq_len, num_experts)
+        gates = torch.softmax(self.gate(x), dim=-1)
+
+        # compute each expert output and weight by gate
+        expert_outputs = []
+        for expert in self.experts:
+            # expert expects (batch*seq_len, d_model) or supports batched input
+            out = expert(x)
+            expert_outputs.append(out)
+
+        # stack experts -> (num_experts, batch, seq_len, d_model)
+        stacked = torch.stack(expert_outputs, dim=0)
+
+        # reshape gates for broadcasting: (1, batch, seq_len, num_experts) -> permute to match
+        # but easier: move experts to (batch, seq_len, num_experts, d_model)
+        stacked = stacked.permute(1, 2, 0, 3)  # -> (batch, seq_len, num_experts, d_model)
+
+        gates = gates.unsqueeze(-1)  # (batch, seq_len, num_experts, 1)
+
+        # weighted sum across experts
+        weighted = (stacked * gates).sum(dim=2)  # (batch, seq_len, d_model)
+        return self.dropout(weighted)
+
+
 class AddNormModel(nn.Module):
     def __init__(self, d_model, dropout=0.1):
         super().__init__()
@@ -166,6 +217,7 @@ class EncoderLayerModel(nn.Module):
         super().__init__()
         self.self_attn = MultiHeadAttentionModel(d_model, n_heads)
         self.add_norm1 = AddNormModel(d_model, dropout)
+        # By default use dense FFN. Can be swapped for MoE externally after construction if desired.
         self.feed_forward = FeedForwardModel(d_model, d_ff, dropout)
         self.add_norm2 = AddNormModel(d_model, dropout)
 
@@ -213,6 +265,7 @@ class DecoderLayerModel(nn.Module):
         self.add_norm1 = AddNormModel(d_model, dropout)
         self.cross_attn = MultiHeadCrossAttention(d_model, n_heads)
         self.add_norm2 = AddNormModel(d_model, dropout)
+        # By default use dense FFN. Can be swapped for MoE externally after construction if desired.
         self.feed_forward = FeedForwardModel(d_model, d_ff, dropout)
         self.add_norm3 = AddNormModel(d_model, dropout)
 
@@ -266,14 +319,27 @@ class TransformerModel(nn.Module):
         d_ff,
         dropout=0.1,
         device=torch.device("cpu"),
+        use_moe: bool = False,
+        num_experts: int = 4,
     ):
         super().__init__()
+        self.use_moe = use_moe
+        self.num_experts = num_experts
+
+        # Build encoder and decoder, injecting MoE layers if requested
         self.encoder = EncoderModel(
             vocab_size, embedding_dim, seq_len, n_layers, n_heads, d_ff, dropout, device
         )
         self.decoder = DecoderModel(
             vocab_size, embedding_dim, seq_len, n_layers, n_heads, d_ff, dropout, device
         )
+
+        if self.use_moe:
+            # Replace feed-forward modules in each encoder and decoder layer with MoE
+            for enc_layer in self.encoder.layers:
+                enc_layer.feed_forward = MoEFeedForward(embedding_dim, d_ff, num_experts=num_experts, dropout=dropout)
+            for dec_layer in self.decoder.layers:
+                dec_layer.feed_forward = MoEFeedForward(embedding_dim, d_ff, num_experts=num_experts, dropout=dropout)
         self.fc_out = nn.Linear(embedding_dim, vocab_size)
 
     def forward(self, src, trg, src_mask=None, trg_mask=None):

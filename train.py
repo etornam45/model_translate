@@ -11,12 +11,17 @@ from model import TransformerModel  # Import your Transformer model
 
 # Configuration
 device = torch.device("mps" if torch.mps.is_available() else "cpu")
+print(f"Using device: {device}")
 BATCH_SIZE = 32
-MAX_LEN = 300
+MAX_LEN = 500
 EPOCHS = 10
-LEARNING_RATE = 0.0001
-VAL_SPLIT = 0.3
+LEARNING_RATE = 0.001
+VAL_SPLIT = 0.2
 PATIENCE = 5
+
+# Mixture-of-Experts settings
+USE_MOE = True
+NUM_EXPERTS = 4
 
 # Load tokenizer
 sp = spm.SentencePieceProcessor()
@@ -96,10 +101,12 @@ model = TransformerModel(
     embedding_dim=512,
     seq_len=MAX_LEN,
     n_layers=2,
-    n_heads=2,
-    d_ff=1*512,
+    n_heads=8,
+    d_ff=512//2,
     dropout=0.1,
     device=device,
+    use_moe=USE_MOE,
+    num_experts=NUM_EXPERTS,
 ).to(device)
 
 # Loss function and optimizer
